@@ -1684,8 +1684,11 @@ static LinkPorts link_ports;
 static const struct retro_link_port_info link_port_serial = {
    0, RETRO_LINK_PROTOCOL_GB_SIO, "Link cable", LINK_SERIAL_CLOCK_RATE, 2, 0, 0
 };
+static const struct retro_link_port_info link_port_infrared = {
+   1, RETRO_LINK_PROTOCOL_GBC_IR, "Infrared port", LINK_INFRARED_CLOCK_RATE, 2, 0, 0
+};
 static const struct retro_link_port_info *const link_port_list[] = {
-   &link_port_serial, NULL
+   &link_port_serial, &link_port_infrared, NULL
 };
 static int gb_NetworkPort = 12345;
 static std::string gb_NetworkClientAddr;
@@ -1747,8 +1750,10 @@ void retro_init(void)
       link.ports             = link_port_list;
       given = environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link) ? &link : NULL;
       gb_link_serial.setInterface(given, 0);
+      gb_link_ir.setInterface(given, 1);
       link_ports.setInterface(given);
       link_ports.add(&gb_link_serial);
+      link_ports.add(&gb_link_ir);
    }
 #endif
 
