@@ -4,7 +4,7 @@
 #include <gambatte.h>
 #include <stdint.h>
 
-#include "link_interface.h"
+#include <libretro.h>
 
 /* A Game Boy Color's infrared port carried by the frontend's link bus.
  *

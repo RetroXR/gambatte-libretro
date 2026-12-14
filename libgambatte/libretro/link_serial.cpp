@@ -236,7 +236,7 @@ void LinkSerial::wire(uint64_t tick, unsigned char type, unsigned char sb, unsig
 	msg[1] = (unsigned char)selfId_;
 	msg[2] = sb;
 	msg[3] = flags;
-	link_->send(handle_, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
+	link_->send_msg(handle_, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
 }
 
 void LinkSerial::publish(unsigned char sb, unsigned char sc)
@@ -360,7 +360,7 @@ void LinkSerial::pump()
 	if (!attached_)
 		return;
 
-	while (link_->recv(handle_, &tick, &from, buf, &len))
+	while (link_->recv_msg(handle_, &tick, &from, buf, &len))
 	{
 		if (len == LS_MSG_SIZE)
 		{

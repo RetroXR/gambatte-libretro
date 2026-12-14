@@ -230,7 +230,7 @@ void LinkInfrared::wire(bool on)
 	msg[0] = IR_LEVEL;
 	msg[1] = (unsigned char)selfId_;
 	msg[2] = on ? 1 : 0;
-	link_->send(handle_, stamp, RETRO_LINK_BROADCAST, msg, sizeof(msg));
+	link_->send_msg(handle_, stamp, RETRO_LINK_BROADCAST, msg, sizeof(msg));
 }
 
 void LinkInfrared::setLed(bool on)
@@ -331,7 +331,7 @@ void LinkInfrared::pump()
 	if (!attached_)
 		return;
 
-	while (link_->recv(handle_, &tick, &from, buf, &len))
+	while (link_->recv_msg(handle_, &tick, &from, buf, &len))
 	{
 		if (len == IR_MSG_SIZE && buf[0] == IR_LEVEL)
 		{
