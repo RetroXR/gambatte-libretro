@@ -54,6 +54,11 @@ static retro_input_state_t input_state_cb;
 static retro_audio_sample_batch_t audio_batch_cb;
 static retro_environment_t environ_cb;
 static gambatte::video_pixel_t* video_buf;
+#ifdef HAVE_NETWORK
+/* While linked the PPU draws into video_buf_draw, and a finished frame
+ * swaps it with video_buf, the picture shown. */
+static gambatte::video_pixel_t* video_buf_draw;
+#endif
 static gambatte::GB gb;
 
 static bool libretro_supports_option_categories = false;
@@ -163,17 +168,12 @@ bool use_official_bootloader = false;
  * buffer no more than ~50% full. (2 * 549) = 1098,
  * so add some padding and round up to (1024 + 512) */
 #define BLIP_BUFFER_SIZE (1024 + 512)
+#define BLIP_TAPS 32
 
 static blipper_t *resampler_l = NULL;
 static blipper_t *resampler_r = NULL;
 
 static bool use_cc_resampler = false;
-
-#ifndef HAVE_NETWORK
-/* No serial support built in, so a chunk is whatever it always was. */
-#define LINK_ADVANCE(n)  (n)
-#define LINK_PRODUCED(n) ((void)0)
-#endif
 
 static int16_t *audio_out_buffer     = NULL;
 static size_t audio_out_buffer_size  = 0;
@@ -345,8 +345,8 @@ static void audio_resampler_init(bool startup)
       CC_init();
    else
    {
-      resampler_l = blipper_new(32, 0.85, 6.5, 64, BLIP_BUFFER_SIZE, NULL);
-      resampler_r = blipper_new(32, 0.85, 6.5, 64, BLIP_BUFFER_SIZE, NULL);
+      resampler_l = blipper_new(BLIP_TAPS, 0.85, 6.5, 64, BLIP_BUFFER_SIZE, NULL);
+      resampler_r = blipper_new(BLIP_TAPS, 0.85, 6.5, 64, BLIP_BUFFER_SIZE, NULL);
 
       /* It is possible for blipper_new() to fail,
        * must handle errors */
@@ -1678,33 +1678,15 @@ static SerialMode gb_serialMode = SERIAL_NONE;
  * something is in view. */
 static LinkInfrared gb_link_ir;
 
-/* How much emulation retro_run may do before the next rendezvous, and what it
- * actually did. A cabled machine cannot simply run a whole chunk and look up
- * afterwards: it would sail past the tick a peer has reached, and a transfer
- * announced for a moment already gone is a byte lost.
- *
- * The infrared port goes first and the cable second, and only one of them may
- * wait. A machine waiting on two buses can be waited on through both, and each
- * bus lines its machines up on its own, so the cable can hold this machine for
- * the other while the light holds the other for this one -- for ever, since
- * neither bus has a timeout. So a port whose cable is carrying a peer goes
- * deaf: it publishes where it is, which costs a lock and holds nobody up, and
- * the cable alone decides how far the machine runs. */
-static unsigned link_advance(unsigned samples)
-{
-   gb_link_ir.setDeaf(gb_link_serial.cabled());
-   samples = gb_link_ir.advance(samples);
-   return gb_link_serial.advance(samples);
-}
+/* The machine's clock on the link, and every port it drives. */
+static LinkPorts link_ports;
 
-static void link_produced(unsigned samples)
-{
-   gb_link_serial.produced(samples);
-   gb_link_ir.produced(samples);
-}
-
-#define LINK_ADVANCE(n)  link_advance(n)
-#define LINK_PRODUCED(n) link_produced(n)
+static const struct retro_link_port_info link_port_serial = {
+   0, RETRO_LINK_PROTOCOL_GB_SIO, "Link cable", LINK_SERIAL_CLOCK_RATE, 2, 0, 0
+};
+static const struct retro_link_port_info *const link_port_list[] = {
+   &link_port_serial, NULL
+};
 static int gb_NetworkPort = 12345;
 static std::string gb_NetworkClientAddr;
 #endif
@@ -1756,14 +1738,17 @@ void retro_init(void)
 
 #ifdef HAVE_NETWORK
    {
-      /* Link interface (libretro/RetroArch#19454). */
+      /* Without the interface every port stays unattached, as with nothing
+       * plugged in. */
       static struct retro_link_interface link;
+      const struct retro_link_interface *given;
       memset(&link, 0, sizeof(link));
-      if (environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link))
-      {
-         gb_link_serial.setInterface(&link, 0);
-         gb_link_ir.setInterface(&link, 1);
-      }
+      link.interface_version = RETRO_LINK_INTERFACE_VERSION;
+      link.ports             = link_port_list;
+      given = environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link) ? &link : NULL;
+      gb_link_serial.setInterface(given, 0);
+      link_ports.setInterface(given);
+      link_ports.add(&gb_link_serial);
    }
 #endif
 
@@ -1776,8 +1761,14 @@ void retro_init(void)
 
 #ifdef _3DS
    video_buf = (gambatte::video_pixel_t*)linearMemAlign(VIDEO_BUFF_SIZE, 128);
+#ifdef HAVE_NETWORK
+   video_buf_draw = (gambatte::video_pixel_t*)linearMemAlign(VIDEO_BUFF_SIZE, 128);
+#endif
 #else
    video_buf = (gambatte::video_pixel_t*)malloc(VIDEO_BUFF_SIZE);
+#ifdef HAVE_NETWORK
+   video_buf_draw = (gambatte::video_pixel_t*)malloc(VIDEO_BUFF_SIZE);
+#endif
 #endif
    /* If allocation failed, retro_load_game will fail later when
     * gb.runFor is asked to render into a NULL buffer; we don't
@@ -1787,6 +1778,10 @@ void retro_init(void)
     * whether the allocator returned dirty memory. */
    if (video_buf)
       memset(video_buf, 0, VIDEO_BUFF_SIZE);
+#ifdef HAVE_NETWORK
+   if (video_buf_draw)
+      memset(video_buf_draw, 0, VIDEO_BUFF_SIZE);
+#endif
 
    check_system_specs();
    
@@ -1828,10 +1823,19 @@ void retro_deinit(void)
 {
 #ifdef _3DS
    linearFree(video_buf);
+#ifdef HAVE_NETWORK
+   linearFree(video_buf_draw);
+#endif
 #else
    free(video_buf);
+#ifdef HAVE_NETWORK
+   free(video_buf_draw);
+#endif
 #endif
    video_buf = NULL;
+#ifdef HAVE_NETWORK
+   video_buf_draw = NULL;
+#endif
    deinit_frame_blending();
    audio_resampler_deinit();
 
@@ -1972,25 +1976,196 @@ static INLINE void invalidate_serialize_size(void)
    serialize_size = 0;
 }
 
-size_t retro_serialize_size(void)
+static size_t gb_state_size(void)
 {
    if (serialize_size == 0)
       serialize_size = gb.stateSize();
    return serialize_size;
 }
 
+#if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
+/* While a port is attached, a state ends with what a frame edge leaves
+ * outside the machine: the link's clock and ports, the resampler and both
+ * pictures. A fixed span ends most frames part way through a picture, and a
+ * resampler started again would not give the next frame the samples it gave
+ * the run the state came from. Little-endian:
+ *
+ *    "GBLK" | u32 size of the block | the link's record |
+ *    u8 resampler | its state, in a field as long as the longer one |
+ *    the picture shown | the picture being drawn
+ *
+ * each picture VIDEO_HEIGHT rows of GB_SCREEN_WIDTH pixels. */
+#define LINK_STATE_HEADER_SIZE 8
+#define LINK_STATE_CC          1
+#define LINK_STATE_BLIPPER     2
+#define LINK_STATE_PICTURE_SIZE \
+   (GB_SCREEN_WIDTH * VIDEO_HEIGHT * sizeof(gambatte::video_pixel_t))
+
+static size_t link_state_audio_size(void)
+{
+   size_t blip = 2 * blipper_state_size(BLIP_TAPS, BLIP_BUFFER_SIZE);
+   return blip > CC_STATE_SIZE ? blip : CC_STATE_SIZE;
+}
+
+static size_t link_state_size(void)
+{
+   return LINK_STATE_HEADER_SIZE + link_ports.stateSize()
+         + 1 + link_state_audio_size() + 2 * LINK_STATE_PICTURE_SIZE;
+}
+
+static unsigned char *link_state_save_picture(unsigned char *out,
+      const gambatte::video_pixel_t *picture)
+{
+   unsigned x, y, i;
+
+   for (y = 0; y < VIDEO_HEIGHT; y++, picture += VIDEO_PITCH)
+      for (x = 0; x < GB_SCREEN_WIDTH; x++)
+         for (i = 0; i < sizeof(gambatte::video_pixel_t); i++)
+            *out++ = (unsigned char)(picture[x] >> (8 * i));
+   return out;
+}
+
+static const unsigned char *link_state_load_picture(const unsigned char *in,
+      gambatte::video_pixel_t *picture)
+{
+   unsigned x, y, i;
+
+   for (y = 0; y < VIDEO_HEIGHT; y++, picture += VIDEO_PITCH)
+   {
+      for (x = 0; x < GB_SCREEN_WIDTH; x++)
+      {
+         gambatte::video_pixel_t pixel = 0;
+         for (i = 0; i < sizeof(gambatte::video_pixel_t); i++)
+            pixel |= (gambatte::video_pixel_t)*in++ << (8 * i);
+         picture[x] = pixel;
+      }
+   }
+   return in;
+}
+
+static void link_state_save(unsigned char *out)
+{
+   LinkStateOut head(out);
+   size_t blip = blipper_state_size(BLIP_TAPS, BLIP_BUFFER_SIZE);
+
+   head.u8('G');
+   head.u8('B');
+   head.u8('L');
+   head.u8('K');
+   head.u32((uint32_t)link_state_size());
+   out += LINK_STATE_HEADER_SIZE;
+
+   link_ports.saveState(out);
+   out += link_ports.stateSize();
+
+   memset(out, 0, 1 + link_state_audio_size());
+   if (use_cc_resampler)
+   {
+      out[0] = LINK_STATE_CC;
+      CC_save_state(out + 1);
+   }
+   else if (resampler_l && resampler_r)
+   {
+      out[0] = LINK_STATE_BLIPPER;
+      blipper_save_state(resampler_l, out + 1);
+      blipper_save_state(resampler_r, out + 1 + blip);
+   }
+   out += 1 + link_state_audio_size();
+
+   out = link_state_save_picture(out, video_buf);
+   link_state_save_picture(out, video_buf_draw);
+}
+
+/* Whether the `len` bytes at `in` are a link block. */
+static bool link_state_block(const unsigned char *in, size_t len)
+{
+   if (len < LINK_STATE_HEADER_SIZE
+         || in[0] != 'G' || in[1] != 'B' || in[2] != 'L' || in[3] != 'K')
+      return false;
+
+   LinkStateIn head(in + 4);
+   return head.u32() == len;
+}
+
+static void link_state_load(const unsigned char *in)
+{
+   size_t blip = blipper_state_size(BLIP_TAPS, BLIP_BUFFER_SIZE);
+
+   in += LINK_STATE_HEADER_SIZE;
+   link_ports.loadState(in);
+   in += link_ports.stateSize();
+
+   /* A state saved under the other resampler has nothing for this one,
+    * which stays as retro_unserialize started it. */
+   if (use_cc_resampler)
+   {
+      if (in[0] == LINK_STATE_CC)
+         CC_load_state(in + 1);
+   }
+   else if (in[0] == LINK_STATE_BLIPPER && resampler_l && resampler_r)
+   {
+      blipper_load_state(resampler_l, in + 1);
+      blipper_load_state(resampler_r, in + 1 + blip);
+   }
+   in += 1 + link_state_audio_size();
+
+   in = link_state_load_picture(in, video_buf);
+   link_state_load_picture(in, video_buf_draw);
+}
+#endif
+
+size_t retro_serialize_size(void)
+{
+#if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
+   if (link_ports.attached())
+      return gb_state_size() + link_state_size();
+#endif
+   return gb_state_size();
+}
+
 bool retro_serialize(void *data, size_t size)
 {
-   if (size != retro_serialize_size())
+   if (!data || size != retro_serialize_size())
       return false;
 
    gb.saveState(data);
+#if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
+   if (link_ports.attached())
+      link_state_save((unsigned char*)data + gb_state_size());
+#endif
    return true;
 }
 
 bool retro_unserialize(const void *data, size_t size)
 {
-   if (size != retro_serialize_size())
+#if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
+   const unsigned char *link_state = NULL;
+#endif
+
+   if (!data)
+      return false;
+
+#if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
+   /* A state with a link block, or without one, taken while no port was
+    * attached. A block that is not this build's, or one with no port here
+    * to take it, leaves the machine's state alone. */
+   if (size > gb_state_size())
+   {
+      const unsigned char *tail = (const unsigned char*)data + gb_state_size();
+
+      if (!link_state_block(tail, size - gb_state_size()))
+         return false;
+      if (link_ports.attached())
+      {
+         if (size != gb_state_size() + link_state_size())
+            return false;
+         link_state = tail;
+      }
+      size = gb_state_size();
+   }
+#endif
+
+   if (size != gb_state_size())
       return false;
 
    /* gb.loadState now bounds-checks against the buffer size
@@ -2001,11 +2176,8 @@ bool retro_unserialize(const void *data, size_t size)
    if (!gb.loadState(data, size))
       return false;
 
-#ifdef HAVE_NETWORK
-   /* Same reasoning as retro_reset: the loaded state carries its own cycle
-    * counter, which has nothing to do with the one being read a moment ago. */
-   gb_link_serial.reset();
-#endif
+   /* No link driver is reset here: the port keeps its handle, and its
+    * ticks and what it holds come from the link block below. */
 
    /* The audio resampler internal state (blipper integrator,
     * CC accumulator/highpass) and the frame-blending history
@@ -2030,6 +2202,22 @@ bool retro_unserialize(const void *data, size_t size)
    /* Zero out frame-blend history so ghost trails from the
     * pre-load timeline don't bleed into the loaded state. */
    reset_frame_blending_buffers();
+
+#if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
+   /* The link block puts the link, the resampler and both pictures back as
+    * they stood. Without one, the ports keep their ticks and forget what
+    * their peers sent, and the pictures go black. */
+   if (link_state)
+      link_state_load(link_state);
+   else if (link_ports.attached())
+   {
+      link_ports.forget();
+      if (video_buf)
+         memset(video_buf, 0, VIDEO_BUFF_SIZE);
+      if (video_buf_draw)
+         memset(video_buf_draw, 0, VIDEO_BUFF_SIZE);
+   }
+#endif
 
    return true;
 }
@@ -2775,6 +2963,14 @@ bool retro_load_game(const struct retro_game_info *info)
    frame_pacing_reset();
    invalidate_serialize_size();
    reset_frame_blending_buffers();
+#ifdef HAVE_NETWORK
+   /* A linked game starts on a black screen at link tick 0. */
+   if (video_buf)
+      memset(video_buf, 0, VIDEO_BUFF_SIZE);
+   if (video_buf_draw)
+      memset(video_buf_draw, 0, VIDEO_BUFF_SIZE);
+   link_ports.restart();
+#endif
 
    environ_cb(RETRO_ENVIRONMENT_GET_CAN_DUPE, &can_dupe);
    if (!can_dupe)
@@ -3054,6 +3250,69 @@ size_t retro_get_memory_size(unsigned id)
    return 0;
 }
 
+#if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
+/* While a port is attached every retro_run is one Game Boy frame of link
+ * time, whatever the LCD does: the frame-start advance, chunks no longer than
+ * the grants allow, and the frame-end publish. No frame is repeated without
+ * running. It shows the last picture that finished, which is the one before
+ * again if none did in this span. */
+static void run_linked_frame(void)
+{
+   union
+   {
+      gambatte::uint_least32_t u32[SOUND_BUFF_SIZE];
+      int16_t i16[2 * SOUND_BUFF_SIZE];
+   } static sound_buf;
+   bool finished = false;
+   unsigned samples;
+
+   link_ports.frameStart();
+
+   while ((samples = link_ports.budget(SOUND_SAMPLES_PER_RUN)) != 0)
+   {
+      if (gb.runFor(video_buf_draw, VIDEO_PITCH, sound_buf.u32, SOUND_BUFF_SIZE, samples) != -1)
+      {
+         gambatte::video_pixel_t *done = video_buf_draw;
+         video_buf_draw = video_buf;
+         video_buf      = done;
+         finished       = true;
+      }
+      link_ports.produced(samples);
+
+      if (use_cc_resampler)
+         CC_renderaudio((audio_frame_t*)sound_buf.u32, samples);
+      else
+      {
+         blipper_renderaudio(sound_buf.i16, samples);
+
+         unsigned read_avail = blipper_read_avail(resampler_l);
+         if (read_avail >= (BLIP_BUFFER_SIZE >> 1))
+            audio_out_buffer_read_blipper(read_avail);
+      }
+   }
+
+   link_ports.frameEnd();
+
+   if (finished && blend_frames)
+      blend_frames();
+
+   video_cb(video_buf, VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_PITCH * sizeof(gambatte::video_pixel_t));
+
+   if (!use_cc_resampler)
+      audio_out_buffer_read_blipper(blipper_read_avail(resampler_l));
+   audio_upload_samples();
+
+   if (rumble_active)
+      apply_rumble();
+
+   /* An attach or detach made here takes effect at a later frame edge; the
+    * next retro_run advances whatever is attached then. */
+   bool updated = false;
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
+      check_variables(false);
+}
+#endif
+
 void retro_run()
 {
    /* libretro_samples_count and libretro_frames_count are
@@ -3062,6 +3321,14 @@ void retro_run()
 
    input_poll_cb();
    update_input_state();
+
+#if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
+   if (link_ports.attached())
+   {
+      run_linked_frame();
+      return;
+   }
+#endif
 
    uint64_t expected_frames = libretro_samples_count / SOUND_SAMPLES_PER_FRAME;
    if (frame_dupe_enabled && libretro_frames_count < expected_frames) // Detect frame dupes.
@@ -3076,7 +3343,7 @@ void retro_run()
       gambatte::uint_least32_t u32[SOUND_BUFF_SIZE];
       int16_t i16[2 * SOUND_BUFF_SIZE];
    } static sound_buf;
-   unsigned samples = LINK_ADVANCE(SOUND_SAMPLES_PER_RUN);
+   unsigned samples = SOUND_SAMPLES_PER_RUN;
 
    while (gb.runFor(video_buf, VIDEO_PITCH, sound_buf.u32, SOUND_BUFF_SIZE, samples) == -1)
    {
@@ -3092,8 +3359,7 @@ void retro_run()
       }
 
       libretro_samples_count += samples;
-      LINK_PRODUCED(samples);
-      samples = LINK_ADVANCE(SOUND_SAMPLES_PER_RUN);
+      samples = SOUND_SAMPLES_PER_RUN;
    }
 #ifdef DUAL_MODE
    while (gb2.runFor(video_buf + GB_SCREEN_WIDTH, VIDEO_PITCH, sound_buf.u32, samples) == -1) {}
@@ -3115,7 +3381,6 @@ void retro_run()
       audio_out_buffer_read_blipper(read_avail);
    }
    libretro_samples_count += samples;
-   LINK_PRODUCED(samples);
    audio_upload_samples();
 
    /* Apply any 'pending' rumble effects */

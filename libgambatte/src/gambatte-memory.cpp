@@ -58,6 +58,13 @@ void Memory::setStatePtrs(SaveState &state) {
 	state.mem.ioamhram.set(ioamhram_, sizeof ioamhram_);
 
 	cart_.setStatePtrs(state);
+
+	/* A Game Boy has one VRAM bank; the second is a Game Boy Color's, and
+	 * loadState clears it. Lend only the first, so it is neither saved nor
+	 * copied in. A state that holds both banks still loads: the parser
+	 * takes the first and skips the rest. */
+	if (!isCgb())
+		state.mem.vram.set(cart_.vramdata(), 0x2000);
 	lcd_.setStatePtrs(state);
 	psg_.setStatePtrs(state);
 }
@@ -239,7 +246,8 @@ static unsigned char shiftInSerial(unsigned sb, unsigned in, int from, int to) {
 }
 #endif
 
-void Memory::updateSerial(unsigned long const cc) {	if (intreq_.eventTime(intevent_serial) != disabled_time) {
+void Memory::updateSerial(unsigned long const cc) {
+	if (intreq_.eventTime(intevent_serial) != disabled_time) {
 		if (intreq_.eventTime(intevent_serial) <= cc) {
 #ifdef HAVE_NETWORK
 			bool fire = ((ioamhram_[0x102] & 0x80) == 0x80);

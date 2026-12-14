@@ -4,50 +4,38 @@
 
 #include "gambatte_log.h"
 
-/* Names the emulated wire. Peers whose ids differ are never joined, which is
- * what keeps a Game Boy link lead out of a Game Boy Advance's socket: mGBA's
- * driver calls its cable "gba-sio" and the two protocols have nothing in
- * common but the shape of the connector. */
-#define LINK_PROTOCOL "gb-sio"
-
-/* Twice 4194304, the Game Boy's normal CPU clock. See the note on now_. */
-#define LINK_CLOCK_RATE ((uint64_t)8388608)
-
 /* Ticks in a serial transfer at normal speed, and at the Game Boy Color's
- * faster 262144 Hz rate. Both are what gambatte itself schedules -- 4096 and
- * 128 cycles -- doubled into link ticks. */
+ * faster 262144 Hz rate: the 4096 and 128 cycles gambatte schedules, doubled
+ * into link ticks. */
 #define LINK_XFER_NORMAL ((uint64_t)8192)
 #define LINK_XFER_FAST ((uint64_t)256)
 
-/* Rendezvous roughly every quarter of a transfer.
+/* How far ahead of itself a machine promises not to send, and so how late
+ * every message lands and how far it runs between advances.
  *
- * The horizon is how far two machines may drift apart, and it is also how stale
- * the peer's serial register can be when this one clocks a byte out of it. A
- * game arms its end -- writes SB, then SC -- and then waits, so the value is
- * settled well before it is read, and a quarter of a byte time (244us of a
- * millisecond) is comfortably inside the gap every link protocol leaves between
- * bytes. Real ones leave far more: a Pokemon trade moves a byte every few
- * milliseconds and Tetris one a frame.
+ * A CLOCK lands on the other machine a horizon after it is sent, and that
+ * machine's re-arm lands back a horizon after it is made, so the clocking end
+ * finds the other armed only if the game leaves more than about two horizons
+ * and an interrupt between one byte and the next. Pokemon's exchange leaves
+ * about 2600 ticks, so a cable in use promises 64, a quarter of a fast
+ * transfer.
  *
- * The floor is cost. Every grain is a rendezvous between two emulation threads,
- * so this cannot go much lower without both cores spending their time
- * synchronising instead of emulating. The fast figure is a quarter of a fast
- * transfer by the same reasoning and is thirty-two times as expensive; it is
- * paid only while a Game Boy Color is actually running its link at 256 kHz,
- * which almost nothing does. */
-#define LINK_GRAIN_NORMAL ((uint64_t)2048)
-#define LINK_GRAIN_FAST ((uint64_t)64)
+ * Every horizon is an advance that may wait on the peer, though, and a linked
+ * pair spends most of a session with its cable silent. An idle cable promises
+ * a quarter of a normal transfer, a thirty-second of the cost. A cable whose
+ * last transfer ran at the fast rate keeps the short horizon while silent: the
+ * first CLOCK after idle can land a whole idle horizon late, eight fast
+ * transfers, and only the rare game that uses that rate pays for it. */
+#define LINK_HORIZON_IN_USE ((uint64_t)64)
+#define LINK_HORIZON_IDLE ((uint64_t)2048)
 
-/* How long a machine keeps saying what it is holding after the cable moves,
- * counted in rendezvous. The window has to outlast the peer reaching its own
- * first rendezvous after the rebuild, which is one; eight is that with room to
- * spare, and costs eight messages of eight bytes. */
-#define LINK_REANNOUNCE_GRAINS 8
+/* How long after its last CLOCK, either way, the cable still counts as in
+ * use: an eighth of a second. A protocol clocks a byte every few
+ * milliseconds, or one a frame as Tetris does. */
+#define LINK_IN_USE_HOLD ((uint64_t)1048576)
 
-/* Bus message. Packed by hand rather than shipped as a struct: both ends are
- * the same build today, but protocol_id exists so that another Game Boy core
- * could speak this later, and by then a shared struct layout would be an
- * assumption nobody remembers having made. */
+/* gb-sio messages (RetroArch's libretro-common/link/PROTOCOLS.md), packed by
+ * hand so that another core can speak them. */
 enum
 {
 	LS_STATE = 1,
@@ -63,29 +51,19 @@ enum
 #define LS_MSG_SIZE 8
 
 LinkSerial::LinkSerial()
-	: link_(0)
-	, port_(0)
-	, handle_(0)
-	, attached_(false)
-	, selfId_(0)
-	, peers_(0)
-	, cabled_(false)
-	, now_(0)
-	, floor_(0)
-	, lastRaw_(0)
-	, haveRaw_(false)
+	: LinkPortBase(RETRO_LINK_PROTOCOL_GB_SIO, LINK_SERIAL_CLOCK_RATE, "Link cable")
 	, doubleSpeed_(false)
-	, horizon_(LINK_GRAIN_NORMAL)
-	, grain_(LINK_GRAIN_NORMAL)
-	, grant_(0)
+	, atStart_(false)
+	, checkable_(false)
+	, horizon_(LINK_HORIZON_IDLE)
 	, fastSeen_(false)
+	, lastClock_(0)
+	, clockSeen_(false)
 	, peerSb_(0xFF)
 	, peerArmed_(false)
 	, lastSb_(0)
 	, lastFlags_(0)
 	, published_(false)
-	, anchored_(false)
-	, reannounceUntil_(0)
 	, busyUntil_(0)
 	, busy_(false)
 	, clockReady_(false)
@@ -102,52 +80,19 @@ LinkSerial::~LinkSerial()
 	stop();
 }
 
-void LinkSerial::setInterface(const struct retro_link_interface *link, unsigned port)
+void LinkSerial::attached()
 {
-	link_ = link;
-	port_ = port;
-}
-
-bool LinkSerial::start()
-{
-	if (attached_)
-		return true;
-	if (!link_)
-		return false;
-
-	handle_ = link_->attach(port_, LINK_PROTOCOL, LINK_CLOCK_RATE);
-	if (!handle_)
-	{
-		gambatte_log(RETRO_LOG_WARN, "Link cable: the frontend refused port %u\n", port_);
-		return false;
-	}
-
-	attached_ = true;
+	fastSeen_ = false;
+	clockSeen_ = false;
+	lastClock_ = 0;
 	pendingCount_ = 0;
 	published_ = false;
-	anchored_ = false;
-	reannounceUntil_ = 0;
 	clockReady_ = false;
 	busy_ = false;
-	refreshPeers();
-	gambatte_log(RETRO_LOG_INFO, "Link cable: attached to port %u, %u machine(s) on the wire\n",
-	             port_, peers_);
-	return true;
 }
 
-void LinkSerial::stop()
+void LinkSerial::detached()
 {
-	if (!attached_)
-		return;
-
-	link_->detach(handle_);
-	attached_ = false;
-	anchored_ = false;
-	reannounceUntil_ = 0;
-	handle_ = 0;
-	peers_ = 0;
-	cabled_ = false;
-	selfId_ = 0;
 	pendingCount_ = 0;
 	clockReady_ = false;
 	busy_ = false;
@@ -155,60 +100,40 @@ void LinkSerial::stop()
 
 void LinkSerial::reset()
 {
-	/* The bus must never see this machine's clock go backwards, so the total
-	 * carries on from where it stood while the counter it is read from starts
-	 * again from zero. */
-	haveRaw_ = false;
-	pendingCount_ = 0;
+	/* The cycle counter starts again; the next chunk anchors on it. What
+	 * this machine offered or was shifting went with its registers, so its
+	 * STATE goes out again. */
+	unanchor();
 	published_ = false;
-	anchored_ = false;
-	reannounceUntil_ = 0;
-	clockReady_ = false;
 	busy_ = false;
-	fastSeen_ = false;
-	peerSb_ = 0xFF;
-	peerArmed_ = false;
 }
 
 uint64_t LinkSerial::transferTicks(bool fastCgb) const
 {
 	uint64_t ticks = fastCgb ? LINK_XFER_FAST : LINK_XFER_NORMAL;
 
-	/* gambatte schedules a transfer as a fixed number of CPU cycles, and a CPU
-	 * cycle is half as long in double speed, so the same transfer takes half the
-	 * link ticks. That is the hardware's behaviour, not an approximation of it:
-	 * a Game Boy Color in double speed really does clock its serial port twice
-	 * as fast. */
+	/* A transfer is a fixed number of CPU cycles, and a cycle is half as long
+	 * in double speed, as on the hardware. */
 	return doubleSpeed_ ? (ticks >> 1) : ticks;
 }
 
-void LinkSerial::note(unsigned long cc, bool doubleSpeed)
+/* A CLOCK went down the wire at `tick`, from either end. The horizon
+ * shortens at once. */
+void LinkSerial::clocked(uint64_t tick)
 {
-	doubleSpeed_ = doubleSpeed;
+	lastClock_ = tick;
+	clockSeen_ = true;
+	horizon_ = LINK_HORIZON_IN_USE;
+}
 
-	if (!haveRaw_)
-	{
-		haveRaw_ = true;
-		lastRaw_ = cc;
-	}
-	else if (cc > lastRaw_)
-	{
-		now_ += (uint64_t)(cc - lastRaw_) << (doubleSpeed ? 0 : 1);
-		lastRaw_ = cc;
-	}
-	else if (cc < lastRaw_)
-	{
-		/* gambatte rebases its cycle counter whenever it passes 2^31, so a step
-		 * backwards is bookkeeping rather than time travel. The few cycles
-		 * between the last reading and the rebase are given up; produced() puts
-		 * the total back on the frontend's own count at the end of the chunk. */
-		lastRaw_ = cc;
-	}
+bool LinkSerial::inUse() const
+{
+	return clockSeen_ && now() - lastClock_ < LINK_IN_USE_HOLD;
+}
 
-	if (now_ < floor_)
-		now_ = floor_;
-
-	if (busy_ && now_ >= busyUntil_)
+void LinkSerial::settle()
+{
+	if (busy_ && now() >= busyUntil_)
 	{
 		busy_ = false;
 		published_ = false;
@@ -219,24 +144,12 @@ void LinkSerial::wire(uint64_t tick, unsigned char type, unsigned char sb, unsig
 {
 	unsigned char msg[LS_MSG_SIZE];
 
-	/* Nothing may be sent before this machine has rendezvoused, because the
-	 * rendezvous is what anchors the origin the bus measures a tick from. A
-	 * message sent between a bus rebuild and the next one carries an offset from
-	 * an origin that has been thrown away, and lands in the peer's far future
-	 * where its clock never reaches it. Asking to advance to where this machine
-	 * already stands is granted at once, so this costs a lock and never a wait. */
-	if (!anchored_)
-	{
-		grant_ = link_->advance(handle_, now_, now_ + horizon_, now_, 0);
-		anchored_ = true;
-	}
-
 	memset(msg, 0, sizeof(msg));
 	msg[0] = type;
-	msg[1] = (unsigned char)selfId_;
+	msg[1] = (unsigned char)busIndex();
 	msg[2] = sb;
 	msg[3] = flags;
-	link_->send_msg(handle_, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
+	broadcast(tick, msg, sizeof(msg));
 }
 
 void LinkSerial::publish(unsigned char sb, unsigned char sc)
@@ -244,33 +157,22 @@ void LinkSerial::publish(unsigned char sb, unsigned char sc)
 	unsigned char flags = 0;
 	unsigned char out;
 
-	if (!attached_)
-		return;
-
 	/* Nobody on the wire to tell. A game polling for a partner flips SC
-	 * thousands of times a second, and each flip was a message to an empty
-	 * wire (a Game Boy alone ran Super R.C. Pro-Am at half speed). Left
-	 * unpublished, so the state goes out as soon as a peer joins (refreshPeers
-	 * and the re-announce window clear published_ too). */
-	if (peers_ < 2)
+	 * thousands of times a second; the STATE goes out once a peer joins
+	 * (membership() clears published_). */
+	if (peers() < 2)
 	{
 		published_ = false;
 		return;
 	}
 
-	/* Armed means the guest has set the transfer bit and is waiting to be
-	 * clocked. A machine in the middle of a transfer is NOT armed even though
-	 * that bit is still set: the peer's byte is shifted into SB as the transfer
-	 * runs, so what the register holds part way through is half of each byte and
-	 * belongs to nobody. Saying so keeps a peer that clocks during it from
-	 * reading the wreckage.
+	/* Armed: the guest has set the transfer bit and waits to be clocked. A
+	 * machine in the middle of a transfer is not, though the bit is still
+	 * set: what SB holds part way through belongs to nobody.
 	 *
-	 * The transfer SPEED is deliberately not published. SC bit 1 selects the Game
-	 * Boy Color's faster clock, but an original Game Boy reads it back as 1
-	 * whatever was written -- gambatte ORs 0x7E into every SC write, as the
-	 * hardware's unused bits do -- so a state carrying it would call every DMG on
-	 * the wire fast. Speed belongs to whichever machine clocks the transfer, and
-	 * that is what LS_CLOCK carries. */
+	 * The speed is not published. An original Game Boy reads SC bit 1 back
+	 * as 1 whatever was written, so it would call every DMG fast. Speed
+	 * belongs to the machine that clocks, and CLOCK carries it. */
 	if ((sc & 0x80) && !busy_)
 		flags |= LS_FLAG_ARMED;
 
@@ -283,28 +185,17 @@ void LinkSerial::publish(unsigned char sb, unsigned char sc)
 	lastFlags_ = flags;
 	published_ = true;
 
-	/* Stamped a horizon ahead, which is the promise this machine published to
-	 * the bus and has to keep. A peer reading it at that tick is reading a
-	 * register this one settled a horizon ago -- which is exactly the delay a
-	 * cable's own length would not give you, and is the price of letting two
-	 * machines run without asking each other's permission every cycle. */
-	wire(now_ + horizon_, LS_STATE, out, flags);
+	/* Stamped a horizon ahead, at or past the promise this machine made. */
+	wire(now() + horizon_, LS_STATE, out, flags);
 }
 
 void LinkSerial::queue(const Pending &msg)
 {
 	if (pendingCount_ >= PENDING_MAX)
 	{
-		/* Nothing sane fills this: a peer publishes on change, and it cannot change
-		 * more than a handful of times inside one horizon, because it can never be
-		 * more than one ahead of this machine.
-		 *
-		 * So this drops the message and says so, rather than making room by acting
-		 * on an older one early. Acting early would change what the guest reads at a
-		 * moment decided by how many messages happened to have arrived, which is
-		 * wall-clock luck, and that is the one thing that must not reach a guest two
-		 * netplay peers are both replaying. If this ever prints, the reasoning above
-		 * is wrong and that is worth knowing. */
+		/* A peer sends on change, and cannot change this often within a
+		 * horizon. Dropped rather than acted on early, which would change
+		 * what the guest reads. */
 		gambatte_log(RETRO_LOG_WARN,
 			"Link cable: inbox full, dropping a message the horizon should have made"
 			" impossible\n");
@@ -322,6 +213,7 @@ void LinkSerial::apply(const Pending &msg)
 		peerArmed_ = (msg.flags & LS_FLAG_ARMED) != 0;
 		break;
 	case LS_CLOCK:
+		clocked(msg.tick);
 		clockReady_ = true;
 		clockAt_ = msg.tick;
 		clockSb_ = msg.sb;
@@ -334,244 +226,247 @@ void LinkSerial::apply(const Pending &msg)
 
 void LinkSerial::applyDue()
 {
-	while (pendingCount_ > 0 && pending_[0].tick <= now_)
+	while (pendingCount_ > 0 && pending_[0].tick <= now())
 	{
 		apply(pending_[0]);
 		memmove(&pending_[0], &pending_[1], sizeof(Pending) * (pendingCount_ - 1));
 		--pendingCount_;
 	}
-
-	/* A clock nobody answered. The guest was not armed when the peer drove the
-	 * line, so this machine took no part in that transfer and must not take part
-	 * in it later either: leaving it standing would hand the byte to whatever
-	 * the game arms NEXT, one transfer out of step, and a link protocol that
-	 * slips a byte never recovers. */
-	if (clockReady_ && now_ > clockAt_ + transferTicks(clockFast_))
-		clockReady_ = false;
 }
 
-void LinkSerial::pump()
+void LinkSerial::received(uint64_t tick, unsigned from, const unsigned char *data, size_t len)
 {
-	unsigned char buf[LS_MSG_SIZE];
-	uint64_t tick;
-	unsigned from;
-	size_t len = sizeof(buf);
+	Pending msg;
 
-	if (!attached_)
+	(void)from;
+
+	if (len != LS_MSG_SIZE)
 		return;
 
-	while (link_->recv_msg(handle_, &tick, &from, buf, &len))
-	{
-		if (len == LS_MSG_SIZE)
-		{
-			Pending msg;
-			msg.tick = tick;
-			msg.type = buf[0];
-			msg.sb = buf[2];
-			msg.flags = buf[3];
-			queue(msg);
-		}
-		len = sizeof(buf);
-	}
+	msg.tick = tick;
+	msg.type = data[0];
+	msg.sb = data[2];
+	msg.flags = data[3];
+	queue(msg);
 }
 
-void LinkSerial::refreshPeers()
+bool LinkSerial::carries(unsigned count)
 {
-	unsigned was = peers_;
-	unsigned count = 0;
-	int id;
+	if (count <= 2)
+		return true;
 
-	if (!attached_)
-		return;
-
-	id = link_->peers(handle_, &count);
-	cabled_ = id >= 0 && count >= 2;
-	if (id < 0)
-	{
-		selfId_ = 0;
-		peers_ = 0;
-	}
-	else if (count > 2)
-	{
-		/* The bus is protocol-agnostic and will happily join five machines; a
-		 * Game Boy link cable joins two. The four-player adapter existed, but
-		 * gambatte does not emulate it, so carrying a third machine's bytes
-		 * would be inventing a transfer rather than reproducing one. */
-		gambatte_log(RETRO_LOG_WARN,
-		             "Link cable: %u machines on one wire; a Game Boy link cable carries 2\n", count);
-		selfId_ = 0;
-		peers_ = 0;
-	}
-	else
-	{
-		selfId_ = id;
-		peers_ = count;
-	}
-
-	if (peers_ != was)
-	{
-		/* Forget the other end, and say everything again.
-		 *
-		 * What was on the wire a moment ago is not evidence about what is on it
-		 * now: a lead that has moved may be joining two different machines, and
-		 * even the same one has been running unwatched in the meantime. Keeping
-		 * the last state read would let a machine clock a byte out of a register
-		 * it has not been told the contents of since before the cable moved.
-		 *
-		 * And a machine cabled in after the last change would otherwise never hear
-		 * a state at all, leaving both ends waiting to be told the other was
-		 * there. Anything already in flight belonged to the old cable and goes
-		 * with it. */
-		peerSb_ = 0xFF;
-		peerArmed_ = false;
-		published_ = false;
-		anchored_ = false;
-		reannounceUntil_ = now_ + LINK_REANNOUNCE_GRAINS * grain_;
-		clockReady_ = false;
-		pendingCount_ = 0;
-		gambatte_log(RETRO_LOG_INFO, "Link cable: %u machine(s) on the wire, this one is %d\n",
-		             peers_, selfId_);
-	}
+	gambatte_log(RETRO_LOG_WARN,
+	             "Link cable: %u machines on one wire; a Game Boy link cable carries 2\n", count);
+	return false;
 }
 
-unsigned LinkSerial::advance(unsigned wanted)
+void LinkSerial::membership()
 {
-	uint64_t headroom;
-	unsigned budget;
+	/* Forget the other end, and say everything again. What was on the wire
+	 * before the change is no evidence about what is on it now, and a
+	 * machine cabled in since has never heard this one's STATE. What was in
+	 * flight belonged to the old cable. */
+	peerSb_ = 0xFF;
+	peerArmed_ = false;
+	published_ = false;
+	clockReady_ = false;
+	pendingCount_ = 0;
+}
 
-	if (!attached_)
-		return wanted;
+void LinkSerial::ask(uint64_t tick, uint64_t frameEnd, uint64_t &safe, uint64_t &request)
+{
+	horizon_ = (inUse() || fastSeen_) ? LINK_HORIZON_IN_USE : LINK_HORIZON_IDLE;
 
-	grain_ = fastSeen_ ? LINK_GRAIN_FAST : LINK_GRAIN_NORMAL;
-	horizon_ = grain_;
+	safe = promiseTo(tick + horizon_);
 
-	refreshPeers();
+	/* Never past its own promise, nor the span's end. */
+	request = tick + horizon_;
+	if (request > frameEnd)
+		request = frameEnd;
+}
 
-	/* Publish before reading. A peer parked on this machine's horizon cannot
-	 * move until it has been told the horizon moved, and it may be sitting on
-	 * the very message this machine is about to want. */
-	uint32_t wakeFlags = RETRO_LINK_WAKE_NONE;
-	grant_ = link_->advance(handle_, now_, now_ + horizon_, now_ + grain_, &wakeFlags);
-	anchored_ = true;
-	pump();
+void LinkSerial::due()
+{
 	applyDue();
-
-	/* Say it again for a while after the cable moves. A state published while the
-	 * peer was still off its timeline was dropped on the way, and this machine's
-	 * serial registers may not change again for minutes -- a Game Boy waiting to
-	 * be clocked writes SB and SC once and then does nothing at all -- so there
-	 * is no second chance coming on its own. */
-	if (peers_ >= 2 && now_ < reannounceUntil_)
-		published_ = false;
-
-	if (grant_ == RETRO_LINK_UNBOUNDED)
-		return wanted;
-	if (wakeFlags != RETRO_LINK_WAKE_NONE && grant_ <= now_)
-		return 1;
-
-	headroom = (grant_ > now_) ? (grant_ - now_) : 0;
-	budget = (unsigned)(headroom / 4);
-
-	/* Never zero: a chunk that produces nothing would spin retro_run without
-	 * the machine ever reaching the tick it has been granted. */
-	if (budget < 8)
-		budget = 8;
-	if (budget > wanted)
-		budget = wanted;
-	return budget;
+	settle();
 }
 
-void LinkSerial::produced(unsigned samples)
+/* The machine stops at a waiting message's landing tick and at the end of its
+ * own transfer, so each is acted on as the next chunk starts. */
+uint64_t LinkSerial::dueAt() const
 {
-	if (!attached_)
-		return;
+	uint64_t at = RETRO_LINK_UNBOUNDED;
 
-	floor_ += (uint64_t)samples * 4;
-	if (now_ < floor_)
-		now_ = floor_;
+	if (pendingCount_ > 0)
+		at = pending_[0].tick;
+	if (busy_ && busyUntil_ < at)
+		at = busyUntil_;
+	return at;
+}
 
-	/* The chunk's end is now the anchor. Re-reading the cycle counter from here
-	 * rather than carrying the old reading forward is what stops the tail of
-	 * every chunk -- everything after its last event -- being counted twice. */
-	haveRaw_ = false;
+void LinkSerial::running(uint64_t tick)
+{
+	LinkPortBase::running(tick);
+	atStart_ = true;
+	checkable_ = false;
+}
 
-	if (busy_ && now_ >= busyUntil_)
+void LinkSerial::stopped()
+{
+	LinkPortBase::stopped();
+	atStart_ = false;
+	checkable_ = false;
+}
+
+/* Not saved: doubleSpeed_, set by the first report of a chunk before it is
+ * read; atStart_ and checkable_, which end with the chunk; horizon_, which
+ * ask() sets at every advance. Slots past pendingCount_ are written as zeros,
+ * so one state always saves the same bytes. */
+void LinkSerial::saveState(LinkStateOut &out) const
+{
+	unsigned i;
+
+	LinkPortBase::saveState(out);
+	out.u8(fastSeen_);
+	out.u64(lastClock_);
+	out.u8(clockSeen_);
+	out.u8(peerSb_);
+	out.u8(peerArmed_);
+	out.u8(lastSb_);
+	out.u8(lastFlags_);
+	out.u8(published_);
+	out.u64(busyUntil_);
+	out.u8(busy_);
+	out.u8(clockReady_);
+	out.u64(clockAt_);
+	out.u8(clockSb_);
+	out.u8(clockFast_);
+	out.u8(pendingCount_);
+	for (i = 0; i < PENDING_MAX; i++)
 	{
-		busy_ = false;
-		published_ = false;
+		if (i < pendingCount_)
+		{
+			out.u64(pending_[i].tick);
+			out.u8(pending_[i].type);
+			out.u8(pending_[i].sb);
+			out.u8(pending_[i].flags);
+		}
+		else
+			out.zeros(8 + 3);
 	}
+}
+
+void LinkSerial::loadState(LinkStateIn &in)
+{
+	unsigned i;
+
+	LinkPortBase::loadState(in);
+	fastSeen_ = in.u8() != 0;
+	lastClock_ = in.u64();
+	clockSeen_ = in.u8() != 0;
+	peerSb_ = in.u8();
+	peerArmed_ = in.u8() != 0;
+	lastSb_ = in.u8();
+	lastFlags_ = in.u8();
+	published_ = in.u8() != 0;
+	busyUntil_ = in.u64();
+	busy_ = in.u8() != 0;
+	clockReady_ = in.u8() != 0;
+	clockAt_ = in.u64();
+	clockSb_ = in.u8();
+	clockFast_ = in.u8() != 0;
+	pendingCount_ = in.u8();
+	if (pendingCount_ > PENDING_MAX)
+		pendingCount_ = PENDING_MAX;
+	for (i = 0; i < PENDING_MAX; i++)
+	{
+		pending_[i].tick = in.u64();
+		pending_[i].type = in.u8();
+		pending_[i].sb = in.u8();
+		pending_[i].flags = in.u8();
+	}
+	atStart_ = false;
+	checkable_ = false;
+}
+
+void LinkSerial::forget()
+{
+	/* The registers are another state's: this side starts again as at a
+	 * reset, and what the peer said was said to the machine that is gone. */
+	reset();
+	peerSb_ = 0xFF;
+	peerArmed_ = false;
+	clockReady_ = false;
+	pendingCount_ = 0;
 }
 
 void LinkSerial::tick(unsigned long cc, bool doubleSpeed, unsigned char sb, unsigned char sc)
 {
-	if (!attached_)
+	if (!inChunk())
 		return;
 
+	/* What time brings, a message coming due or a transfer ending, is acted
+	 * on as a chunk starts (due()), not here. */
+	checkable_ = atStart_;
+	atStart_ = false;
+	doubleSpeed_ = doubleSpeed;
 	note(cc, doubleSpeed);
-	applyDue();
 	publish(sb, sc);
 }
 
 bool LinkSerial::check(unsigned char out, unsigned char &in, bool &fastCgb)
 {
-	/* `out` is this machine's own serial register, which the network version
-	 * writes back down the socket here. Nothing does with it: the peer read this
-	 * machine's register out of the state it published, a horizon ago, because
-	 * on a real cable the byte is already sitting in the shift register when the
-	 * clock arrives -- there is nothing to ask for and nobody to ask. */
+	/* `out` is the peer's to read, and it did, out of this machine's last
+	 * STATE: on a cable the byte sits in the shift register before the
+	 * clock arrives. */
 	(void)out;
 
-	if (!attached_ || peers_ < 2)
+	if (!inChunk() || !checkable_)
 		return false;
+	checkable_ = false;
 
-	/* No pump here. The core calls this on EVERY instruction while the guest is
-	 * armed, and a game that busy-loops armed (Super R.C. Pro-Am and Micro
-	 * Machines poll for the DMG-07 that way) paid a locked recv per instruction:
-	 * a Game Boy on the adapter ran at a sixth of real time or stalled outright.
-	 * Nothing is lost: a peer stamps every message at least its horizon ahead, so
-	 * one due before this machine's grant arrived before advance() granted it,
-	 * and advance() pumps. */
-	applyDue();
-
-	if (!clockReady_ || now_ < clockAt_)
+	if (peers() < 2 || !clockReady_ || now() < clockAt_)
 		return false;
 
 	clockReady_ = false;
+
+	/* A CLOCK nobody answered within its transfer is dropped: taken later it
+	 * would hand its byte to the transfer the game arms next, one out of
+	 * step. */
+	if (now() > clockAt_ + transferTicks(clockFast_))
+		return false;
+
 	in = clockSb_;
 	fastCgb = clockFast_;
 	fastSeen_ = clockFast_;
 
 	busy_ = true;
-	busyUntil_ = now_ + transferTicks(clockFast_);
+	busyUntil_ = now() + transferTicks(clockFast_);
 	published_ = false;
+	publish(0xFF, 0);
 	return true;
 }
 
 unsigned char LinkSerial::send(unsigned char data, bool fastCgb)
 {
-	if (!attached_ || peers_ < 2)
+	if (!inChunk() || peers() < 2)
 		return 0xFF;
 
-	pump();
 	applyDue();
 	fastSeen_ = fastCgb;
+	clocked(now());
 
-	/* Announced a horizon out, not at this instant. The peer may have run as far
-	 * as this machine's published horizon and no further, so a transfer stamped
-	 * there is one it is guaranteed not to have passed -- which is the whole
-	 * reason the promise exists. It also means the peer's half of the transfer
-	 * starts a horizon after this machine's; the two interrupts land that far
-	 * apart, and no link protocol notices, because on real hardware the gap
-	 * between one byte and the next is measured in milliseconds. */
-	wire(now_ + horizon_, LS_CLOCK, data, fastCgb ? LS_FLAG_FAST : 0);
+	/* Stamped a horizon out: the peer may have run up to this machine's
+	 * promise and no further, so it has not passed this tick. Its half of the
+	 * transfer starts that much after this one's. */
+	wire(now() + horizon_, LS_CLOCK, data, fastCgb ? LS_FLAG_FAST : 0);
 
 	busy_ = true;
-	busyUntil_ = now_ + transferTicks(fastCgb);
+	busyUntil_ = now() + transferTicks(fastCgb);
 	published_ = false;
+	publish(0xFF, 0);
 
-
-	/* What the other end had in its register. An unarmed peer reads back as the
-	 * 0xFF of an open line, which is what a Game Boy clocking a cable with
-	 * nothing listening on it gets, and what the game is written to expect. */
+	/* What the peer's register held as its last STATE landed. An unarmed
+	 * peer reads as the 0xFF of an open line. */
 	return peerArmed_ ? peerSb_ : 0xFF;
 }

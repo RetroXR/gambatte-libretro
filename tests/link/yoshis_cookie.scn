@@ -1,0 +1,25 @@
+# Two Game Boys play Yoshi's Cookie against each other over the link cable
+# (gb-sio). Each picks VS on the title screen and goes through the menus,
+# then each moves its own cursor and shifts rows of cookies. The state is
+# saved in the game, between two exchanges; then the cable is pulled and
+# plugged back in, and console 1 is reset.
+#
+# Binds: gambatte, the core; cookie, Yoshi's Cookie (USA, Europe), .gb.
+console 0 core=gambatte rom=cookie
+console 1 core=gambatte rom=cookie
+option 0 gambatte_gb_link_mode Link Cable
+option 1 gambatte_gb_link_mode Link Cable
+option 0 gambatte_gb_bootloader disabled
+option 1 gambatte_gb_bootloader disabled
+input 0 0 yoshis_cookie_c0.inp
+input 1 0 yoshis_cookie_c1.inp
+0 cable 0:0 1:0
+400 checkpoint menu
+900 checkpoint start
+1040 save mid
+1200 checkpoint game
+1260 uncable 0:0
+1320 cable 0:0 1:0
+1380 reset 1
+1500 checkpoint after
+1560 end

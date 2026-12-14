@@ -132,6 +132,7 @@ class imemstream
 
       bool fail() const { return failed_; }
       bool good() const { return !failed_ && rd_ptr < rd_end; }
+      const uint8_t *cur() const { return rd_ptr; }
 
    private:
       const uint8_t *rd_ptr;
@@ -156,10 +157,28 @@ enum AsciiChar {
 	  p,   q,   r,   s,   t,   u,   v,   w,   x,   y,   z, LBR, BAR, RBR, TLD, DEL
 };
 
+/* A memory block loads straight into the machine, so the parser only notes
+ * where it lies in the state and copies it once the whole state is known to
+ * be good: a refused state leaves the machine as it was, in one pass. */
+struct StateLoadBlock {
+	const unsigned char *src;
+	void *dst;
+	unsigned long n;
+	bool isBool;
+};
+
+struct StateLoadBlocks {
+	enum { capacity = 16 };
+	StateLoadBlock block[capacity];
+	unsigned count;
+};
+
 struct Saver {
 	const char *label;
 	void (*save)(omemstream &file, const SaveState &state);
 	void (*load)(imemstream &file, SaveState &state);
+	/* Memory blocks only: note the block instead of loading it. */
+	bool (*stage)(imemstream &file, SaveState &state, StateLoadBlocks &blocks);
 	unsigned char labelsize;
 };
 
@@ -291,6 +310,61 @@ static void read(imemstream &file, bool *data, unsigned long sz) {
 	file.ignore(size - sz);
 }
 
+/* Notes a memory block of sz bytes, or with exact set refuses one saved at
+ * another size: the machine sets the size of WRAM and the cartridge that of
+ * SRAM, so a state that saved either at another size is of another machine
+ * or game. A block saved again under the same label replaces the first. */
+static bool stageBlock(imemstream &file, void *dst, unsigned long sz, bool isBool,
+		bool exact, StateLoadBlocks &blocks) {
+	const unsigned long size = get24(file);
+	const unsigned char *const src = file.cur();
+	unsigned i;
+
+	file.ignore(size);
+
+	if (exact && size != sz)
+		return false;
+
+	for (i = 0; i < blocks.count && blocks.block[i].dst != dst; ++i)
+		;
+
+	if (i == StateLoadBlocks::capacity)
+		return false;
+
+	if (i == blocks.count)
+		++blocks.count;
+
+	blocks.block[i].src    = src;
+	blocks.block[i].dst    = dst;
+	blocks.block[i].n      = size < sz ? size : sz;
+	blocks.block[i].isBool = isBool;
+	return true;
+}
+
+static bool stageBlock(imemstream &file, unsigned char *dst, unsigned long sz,
+		bool exact, StateLoadBlocks &blocks) {
+	return stageBlock(file, dst, sz, false, exact, blocks);
+}
+
+static bool stageBlock(imemstream &file, bool *dst, unsigned long sz,
+		bool exact, StateLoadBlocks &blocks) {
+	return stageBlock(file, dst, sz, true, exact, blocks);
+}
+
+static void commitBlocks(const StateLoadBlocks &blocks) {
+	for (unsigned i = 0; i < blocks.count; ++i) {
+		const StateLoadBlock &b = blocks.block[i];
+
+		if (b.isBool) {
+			bool *const dst = static_cast<bool *>(b.dst);
+
+			for (unsigned long j = 0; j < b.n; ++j)
+				dst[j] = b.src[j] != 0;
+		} else if (b.n)
+			std::memcpy(b.dst, b.src, b.n);
+	}
+}
+
 } // anon namespace
 
 namespace gambatte {
@@ -313,8 +387,10 @@ public:
 
 static void pushSaver(SaverList::list_t &list, const char *label,
 		void (*save)(omemstream &file, const SaveState &state),
-		void (*load)(imemstream &file, SaveState &state), unsigned char labelsize) {
-	const Saver saver = { label, save, load, labelsize };
+		void (*load)(imemstream &file, SaveState &state),
+		bool (*stage)(imemstream &file, SaveState &state, StateLoadBlocks &blocks),
+		unsigned char labelsize) {
+	const Saver saver = { label, save, load, stage, labelsize };
 	list.push_back(saver);
 }
 
@@ -325,16 +401,27 @@ SaverList::SaverList() {
 		static void load(imemstream &file, SaveState &state) { read(file, state.arg); } \
 	}; \
 	\
-	pushSaver(list, label, Func::save, Func::load, sizeof label); \
+	pushSaver(list, label, Func::save, Func::load, 0, sizeof label); \
 } while (0)
 
 #define ADDPTR(arg) do { \
 	struct Func { \
 		static void save(omemstream &file, const SaveState &state) { write(file, state.arg.get(), state.arg.size()); } \
-		static void load(imemstream &file, SaveState &state) { read(file, state.arg.ptr, state.arg.size()); } \
+		static bool stage(imemstream &file, SaveState &state, StateLoadBlocks &blocks) { \
+			return stageBlock(file, state.arg.ptr, state.arg.size(), false, blocks); } \
 	}; \
 	\
-	pushSaver(list, label, Func::save, Func::load, sizeof label); \
+	pushSaver(list, label, Func::save, 0, Func::stage, sizeof label); \
+} while (0)
+
+#define ADDSIZEDPTR(arg) do { \
+	struct Func { \
+		static void save(omemstream &file, const SaveState &state) { write(file, state.arg.get(), state.arg.size()); } \
+		static bool stage(imemstream &file, SaveState &state, StateLoadBlocks &blocks) { \
+			return stageBlock(file, state.arg.ptr, state.arg.size(), true, blocks); } \
+	}; \
+	\
+	pushSaver(list, label, Func::save, 0, Func::stage, sizeof label); \
 } while (0)
 
 #define ADDARRAY(arg) do { \
@@ -343,7 +430,7 @@ SaverList::SaverList() {
 		static void load(imemstream &file, SaveState &state) { read(file, state.arg, sizeof(state.arg)); } \
 	}; \
 	\
-	pushSaver(list, label, Func::save, Func::load, sizeof label); \
+	pushSaver(list, label, Func::save, Func::load, 0, sizeof label); \
 } while (0)
 	
 	{ static const char label[] = { c,c,           NUL }; ADD(cpu.cycleCounter); }
@@ -360,8 +447,8 @@ SaverList::SaverList() {
 	{ static const char label[] = { s,k,i,p,       NUL }; ADD(cpu.skip); }
 	{ static const char label[] = { h,a,l,t,       NUL }; ADD(mem.halted); }
 	{ static const char label[] = { v,r,a,m,       NUL }; ADDPTR(mem.vram); }
-	{ static const char label[] = { s,r,a,m,       NUL }; ADDPTR(mem.sram); }
-	{ static const char label[] = { w,r,a,m,       NUL }; ADDPTR(mem.wram); }
+	{ static const char label[] = { s,r,a,m,       NUL }; ADDSIZEDPTR(mem.sram); }
+	{ static const char label[] = { w,r,a,m,       NUL }; ADDSIZEDPTR(mem.wram); }
 	{ static const char label[] = { h,r,a,m,       NUL }; ADDPTR(mem.ioamhram); }
 	{ static const char label[] = { l,d,i,v,u,p,   NUL }; ADD(mem.divLastUpdate); }
 	{ static const char label[] = { l,t,i,m,a,u,p, NUL }; ADD(mem.timaLastUpdate); }
@@ -398,6 +485,7 @@ SaverList::SaverList() {
 	{ static const char label[] = { s,p,b,y,t,e,NO1, NUL }; ADDARRAY(ppu.spByte1List); }
 	{ static const char label[] = { v,c,y,c,l,e,s, NUL }; ADD(ppu.videoCycles); }
 	{ static const char label[] = { e,d,M,NO0,t,i,m, NUL }; ADD(ppu.enableDisplayM0Time); }
+	{ static const char label[] = { s,p,l,c,h,g,   NUL }; ADD(ppu.oamReaderLastChange); }
 	{ static const char label[] = { m,NO0,t,i,m,e, NUL }; ADD(ppu.lastM0Time); }
 	{ static const char label[] = { n,m,NO0,i,r,q, NUL }; ADD(ppu.nextM0Irq); }
 	{ static const char label[] = { b,g,t,w,       NUL }; ADD(ppu.tileword); }
@@ -483,6 +571,7 @@ SaverList::SaverList() {
 	
 #undef ADD
 #undef ADDPTR
+#undef ADDSIZEDPTR
 #undef ADDARRAY
 
 	list.resize(list.size());
@@ -551,13 +640,21 @@ bool StateSaver::loadState(SaveState &state, const void *data, size_t size) {
    file.ignore(get24(file));
 
    const SaverList &list = saver_list();
-   const Array<char> labelbuf(list.maxLabelsize());
-   const Saver labelbufSaver = { labelbuf, 0, 0, list.maxLabelsize() };
+   /* Labels are a few characters: no allocation per load. */
+   enum { labelbuf_size = 16 };
+   char labelbuf[labelbuf_size];
+   const Saver labelbufSaver = { labelbuf, 0, 0, 0, labelbuf_size };
+   const size_t labelmax = list.maxLabelsize() < labelbuf_size
+                         ? list.maxLabelsize() : labelbuf_size;
+
+   StateLoadBlocks blocks;
+   blocks.count = 0;
 
    SaverList::const_iterator done = list.begin();
+   bool reachedLast = false;
 
    while (file.good() && done != list.end()) {
-      file.getline(labelbuf, list.maxLabelsize(), NUL);
+      file.getline(labelbuf, labelmax, NUL);
 
       SaverList::const_iterator it = done;
 
@@ -571,16 +668,30 @@ bool StateSaver::loadState(SaveState &state, const void *data, size_t size) {
       } else
          ++done;
 
-      (*it->load)(file, state);
+      if (it->stage) {
+         if (!(*it->stage)(file, state, blocks))
+            return false;
+      } else
+         (*it->load)(file, state);
+
+      if (it + 1 == list.end())
+         reachedLast = true;
    }
+
+   /* If the parser tripped its failure latch the data was
+    * malformed; reject the load so the caller doesn't end up
+    * with a half-applied state. Every Gambatte state holds the
+    * list's last field, so one that ends before it was cut short.
+    * Only now does anything reach the machine's memory. */
+   if (file.fail() || !reachedLast)
+      return false;
+
+   commitBlocks(blocks);
 
    state.cpu.cycleCounter &= 0x7FFFFFFF;
    state.spu.cycleCounter &= 0x7FFFFFFF;
 
-   /* If the parser tripped its failure latch the data was
-    * malformed; reject the load so the caller doesn't end up
-    * with a half-applied state. */
-   return !file.fail();
+   return true;
 }
 
 size_t StateSaver::stateSize(const SaveState &state) {
